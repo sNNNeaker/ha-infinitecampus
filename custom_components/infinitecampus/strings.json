@@ -35,6 +35,19 @@
       "reauth_successful": "Re-authentication was successful."
     }
   },
+  "entity": {
+    "sensor": {
+      "lunch_balance": {
+        "name": "Lunch balance"
+      },
+      "unread_messages": {
+        "name": "Unread messages"
+      },
+      "announcements": {
+        "name": "Announcements"
+      }
+    }
+  },
   "options": {
     "step": {
       "photos": {
