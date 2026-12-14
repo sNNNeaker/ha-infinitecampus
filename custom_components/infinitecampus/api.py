@@ -23,6 +23,10 @@ class InfiniteCampusConnectionError(InfiniteCampusError):
     """Connection error."""
 
 
+class InfiniteCampusUnsupportedError(InfiniteCampusError):
+    """An optional portal endpoint is missing, forbidden or not usable here."""
+
+
 class _SessionExpired(Exception):
     """Internal: the portal session cookie is no longer accepted."""
 
@@ -31,6 +35,9 @@ class InfiniteCampusClient:
     """HTTP client for Infinite Campus portal endpoints."""
 
     _LOGIN_TTL = timedelta(hours=4)
+    # An optional endpoint refusing a session younger than this is treated as
+    # "not offered" instead of forcing another login.
+    _FRESH_LOGIN = timedelta(seconds=60)
 
     def __init__(
         self,
@@ -57,6 +64,13 @@ class InfiniteCampusClient:
         if base.endswith("/campus"):
             base = base[: -len("/campus")]
         return base
+
+    def _login_is_fresh(self) -> bool:
+        """True when the last successful login is under a minute old."""
+        return bool(
+            self._last_login
+            and dt_util.utcnow() - self._last_login < self._FRESH_LOGIN
+        )
 
     async def async_ensure_login(self) -> None:
         """Ensure the session is authenticated."""
@@ -251,6 +265,51 @@ class InfiniteCampusClient:
                     )
         return events
 
+    async def async_get_food_service_accounts(
+        self, person_id: int
+    ) -> list[dict[str, Any]]:
+        """Lunch accounts of the whole guardian login (any student's personID works)."""
+        data = await self._request_json(
+            "GET",
+            "/campus/resources/prism/portal/foodServiceInfo",
+            params={"personID": str(person_id)},
+            optional_endpoint=True,
+        )
+        return self._optional_rows(data)
+
+    async def async_get_inbox(self) -> list[dict[str, Any]]:
+        """Account-wide message index, newest first.
+
+        Only the index is read. Message bodies (messageView.xsl) are never
+        requested: opening one can mark it as read in the portal.
+        """
+        data = await self._request_json(
+            "GET", "/campus/api/portal/process-message", optional_endpoint=True
+        )
+        return self._optional_rows(data)
+
+    async def async_get_announcements(self) -> list[dict[str, Any]]:
+        """Account-wide portal announcements (user notices)."""
+        data = await self._request_json(
+            "GET", "/campus/resources/portal/userNotice", optional_endpoint=True
+        )
+        return self._optional_rows(data)
+
+    @staticmethod
+    def _optional_rows(data: Any) -> list[dict[str, Any]]:
+        """Rows of an optional endpoint; an error envelope is not an empty list."""
+        if data is None:
+            return []
+        if isinstance(data, dict):
+            if not data:
+                return []
+            if "error" in data or "errors" in data:
+                raise InfiniteCampusUnsupportedError("Unexpected response format")
+            return [data]
+        if isinstance(data, list):
+            return [row for row in data if isinstance(row, dict)]
+        raise InfiniteCampusUnsupportedError("Unexpected response format")
+
     @staticmethod
     def _coerce_int(value: Any) -> int | None:
         if value is None:
@@ -310,16 +369,38 @@ class InfiniteCampusClient:
         method: str,
         path: str,
         params: dict[str, str] | None = None,
+        *,
+        optional_endpoint: bool = False,
     ) -> Any:
-        """Request JSON; on an auth-looking response log in again and retry once."""
+        """Request JSON; on an auth-looking response log in again and retry once.
+
+        An optional endpoint is one a portal may not offer (lunch, messages):
+        it asks for JSON explicitly, and "not available" answers (403, 404, 405,
+        501, an HTML page, a session that is still refused after a fresh login)
+        raise InfiniteCampusUnsupportedError instead of an auth error, so one
+        missing module can neither fail the update nor trigger re-authentication.
+        """
         for attempt in (1, 2):
             await self.async_ensure_login()
             try:
-                result = await self._request_json_once(method, path, params)
+                result = await self._request_json_once(
+                    method, path, params, optional_endpoint=optional_endpoint
+                )
             except _SessionExpired:
+                if optional_endpoint and self._login_is_fresh():
+                    # Refused right after a successful login: the module, not the
+                    # session, is the problem. Logging in again would only repeat
+                    # it on every update.
+                    raise InfiniteCampusUnsupportedError(
+                        "Endpoint refused a fresh session"
+                    ) from None
                 # Cookie no longer valid: force a fresh login before retrying.
                 self._last_login = None
                 if attempt == 2:
+                    if optional_endpoint:
+                        raise InfiniteCampusUnsupportedError(
+                            "Endpoint not available"
+                        ) from None
                     raise InfiniteCampusAuthError(
                         "Authentication required"
                     ) from None
@@ -332,13 +413,27 @@ class InfiniteCampusClient:
         method: str,
         path: str,
         params: dict[str, str] | None,
+        *,
+        optional_endpoint: bool = False,
     ) -> Any:
         url = f"{self._base_url}{path}"
+        # Some endpoints answer with an HTML/XML listing unless JSON is requested.
+        headers = {"Accept": "application/json"} if optional_endpoint else None
         try:
             async with self._semaphore:
                 async with self._session.request(
-                    method, url, params=params, allow_redirects=False
+                    method,
+                    url,
+                    params=params,
+                    headers=headers,
+                    allow_redirects=False,
                 ) as resp:
+                    if optional_endpoint and resp.status in (403, 404, 405, 501):
+                        # A module the portal does not offer (or this login may not
+                        # use) is not a rejected session.
+                        raise InfiniteCampusUnsupportedError(
+                            f"Endpoint not available: {resp.status}"
+                        )
                     if resp.status in (401, 403, 302):
                         raise _SessionExpired
                     if resp.status >= 400:
@@ -349,6 +444,10 @@ class InfiniteCampusClient:
                     if "application/json" in content_type:
                         return await resp.json()
                     if "text/html" in content_type:
+                        if optional_endpoint:
+                            raise InfiniteCampusUnsupportedError(
+                                "Endpoint returned HTML"
+                            )
                         raise _SessionExpired
                     text = (await resp.text()).strip()
                     if text == "":

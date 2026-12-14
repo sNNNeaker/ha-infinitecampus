@@ -6,7 +6,7 @@ import asyncio
 import logging
 import re
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
@@ -20,6 +20,7 @@ from .api import (
     InfiniteCampusClient,
     InfiniteCampusConnectionError,
     InfiniteCampusError,
+    InfiniteCampusUnsupportedError,
 )
 from .const import DEFAULT_UPDATE_INTERVAL
 
@@ -31,6 +32,13 @@ TERM_GRADE_PRIORITY = [
 ]
 FINAL_GRADE_PRIORITY = ["Final Grade"]
 TERM_SLOT_COUNT = 4
+# A failed optional request (timeout, server error, undecodable body) must not
+# fail the whole update: the last good value is kept instead.
+_OPTIONAL_FAILURES = (InfiniteCampusConnectionError, TimeoutError, ValueError)
+# Free text from the portal is shortened before it becomes an entity attribute.
+MAX_TEXT_LENGTH = 255
+# How long an optional source that answered "not offered" is left alone.
+_UNSUPPORTED_BACKOFF = timedelta(hours=6)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -92,6 +100,39 @@ class StudentSnapshot:
     attendance_days: list[dict[str, Any]] = field(default_factory=list)
     instructional_days: list[str] = field(default_factory=list)
     day_events: list[dict[str, Any]] = field(default_factory=list)
+    # Lunch account balance; None when the portal has no food service for the student.
+    lunch_balance: float | None = None
+    lunch_shared_account: bool = False
+
+
+@dataclass(slots=True)
+class MessageSummary:
+    """Account-wide inbox summary (index only, never message bodies)."""
+
+    unread: int
+    total: int
+    action_required: int
+    latest_subject: str | None
+    latest_posted: str | None
+    latest_type: str | None
+    latest_student: str | None
+
+
+@dataclass(slots=True)
+class AnnouncementSummary:
+    """Account-wide portal announcements summary."""
+
+    count: int
+    latest_text: str | None
+    latest_date: str | None
+
+
+@dataclass(slots=True)
+class AccountSnapshot:
+    """Data that belongs to the login, not to a student; None means unavailable."""
+
+    messages: MessageSummary | None = None
+    announcements: AnnouncementSummary | None = None
 
 
 class InfiniteCampusDataUpdateCoordinator(
@@ -113,6 +154,11 @@ class InfiniteCampusDataUpdateCoordinator(
             update_interval=DEFAULT_UPDATE_INTERVAL,
         )
         self._client = client
+        # Account-wide data, kept next to `data` (which is per student).
+        self.account = AccountSnapshot()
+        # Optional source -> time before which it is not asked again, after it
+        # answered "not offered" (each retry can cost a fresh portal login).
+        self._unsupported_until: dict[str, datetime] = {}
         # person_id -> (fetch date, instructional days, day events); the school calendar changes rarely.
         self._school_calendar_cache: dict[
             int, tuple[date, list[str], list[dict[str, Any]]]
@@ -267,11 +313,97 @@ class InfiniteCampusDataUpdateCoordinator(
                     day_events=day_events,
                 )
 
+            await self._async_update_lunch(snapshots)
+            await self._async_update_account()
             return snapshots
         except InfiniteCampusAuthError as err:
             raise ConfigEntryAuthFailed("Invalid authentication") from err
         except (InfiniteCampusConnectionError, InfiniteCampusError) as err:
             raise UpdateFailed(str(err)) from err
+
+    def _skip_unsupported(self, source: str) -> bool:
+        """True while an optional source is in its back-off after "not offered"."""
+        until = self._unsupported_until.get(source)
+        return until is not None and dt_util.utcnow() < until
+
+    def _mark_unsupported(self, source: str, err: Exception) -> None:
+        """Back off an optional source and say why its sensor is unavailable."""
+        self._unsupported_until[source] = dt_util.utcnow() + _UNSUPPORTED_BACKOFF
+        _LOGGER.info(
+            "Infinite Campus %s not available from this portal (%s); its sensor "
+            "stays unavailable and the portal is asked again in %s",
+            source.replace("_", " "),
+            err,
+            _UNSUPPORTED_BACKOFF,
+        )
+
+    async def _async_update_lunch(self, snapshots: dict[int, StudentSnapshot]) -> None:
+        """Lunch balances: one account-wide request, mapped to students.
+
+        An unsupported portal leaves the balances unset (unavailable, not 0). A
+        failed request keeps the last good value; the next update tries again.
+        """
+        if not snapshots or self._skip_unsupported("lunch_balance"):
+            return
+        try:
+            accounts = await self._client.async_get_food_service_accounts(
+                next(iter(snapshots))
+            )
+        except InfiniteCampusUnsupportedError as err:
+            self._mark_unsupported("lunch_balance", err)
+            return
+        except _OPTIONAL_FAILURES as err:
+            _LOGGER.debug("Lunch balance not updated: %s", err)
+            for person_id, snapshot in snapshots.items():
+                previous = (self.data or {}).get(person_id)
+                if previous:
+                    snapshot.lunch_balance = previous.lunch_balance
+                    snapshot.lunch_shared_account = previous.lunch_shared_account
+            return
+        for person_id, snapshot in snapshots.items():
+            own = [
+                account
+                for account in accounts
+                if person_id in _account_person_ids(account)
+                and isinstance(account.get("currentBalance"), (int, float))
+                and not isinstance(account.get("currentBalance"), bool)
+            ]
+            if own:
+                snapshot.lunch_balance = round(
+                    sum(float(account["currentBalance"]) for account in own), 2
+                )
+                snapshot.lunch_shared_account = any(
+                    len(_account_person_ids(account)) > 1 for account in own
+                )
+
+    async def _async_update_account(self) -> None:
+        """Inbox and announcements (account-wide, one request each per update)."""
+        if not self._skip_unsupported("messages"):
+            await self._async_update_messages()
+        if not self._skip_unsupported("announcements"):
+            await self._async_update_announcements()
+
+    async def _async_update_messages(self) -> None:
+        try:
+            self.account.messages = _summarize_messages(
+                await self._client.async_get_inbox()
+            )
+        except InfiniteCampusUnsupportedError as err:
+            self._mark_unsupported("messages", err)
+            self.account.messages = None
+        except _OPTIONAL_FAILURES as err:
+            _LOGGER.debug("Messages not updated: %s", err)
+
+    async def _async_update_announcements(self) -> None:
+        try:
+            self.account.announcements = _summarize_announcements(
+                await self._client.async_get_announcements()
+            )
+        except InfiniteCampusUnsupportedError as err:
+            self._mark_unsupported("announcements", err)
+            self.account.announcements = None
+        except _OPTIONAL_FAILURES as err:
+            _LOGGER.debug("Announcements not updated: %s", err)
 
     async def _async_school_calendar(
         self, student: dict[str, Any], person_id: int, today: date
@@ -296,6 +428,78 @@ class InfiniteCampusDataUpdateCoordinator(
             return (cached[1], cached[2]) if cached else ([], [])
         self._school_calendar_cache[person_id] = (today, days, events)
         return days, events
+
+
+def _account_person_ids(account: dict[str, Any]) -> set[int]:
+    """personIDs of the students that use a lunch account."""
+    entities = account.get("accountPersonEntities")
+    if not isinstance(entities, list):
+        return set()
+    return {
+        person_id
+        for entity in entities
+        if isinstance(entity, dict)
+        and (person_id := _coerce_int(entity.get("personID"))) is not None
+    }
+
+
+def _short_text(value: Any) -> str | None:
+    """Plain, single-line, length-limited text from a portal field."""
+    if not isinstance(value, str):
+        return None
+    # Bound the input before the regex; only the first MAX_TEXT_LENGTH characters are kept.
+    text = " ".join(re.sub(r"<[^>]+>", " ", value[: MAX_TEXT_LENGTH * 8]).split())
+    if not text:
+        return None
+    if len(text) > MAX_TEXT_LENGTH:
+        return text[: MAX_TEXT_LENGTH - 1] + "…"
+    return text
+
+
+def _summarize_messages(items: list[dict[str, Any]]) -> MessageSummary:
+    """Counts and the newest message of the inbox index."""
+    # The portal lists newest first; sorting keeps that if it ever does not.
+    ordered = sorted(
+        items,
+        key=lambda item: str(item.get("postedTimestamp") or item.get("date") or ""),
+        reverse=True,
+    )
+    latest = ordered[0] if ordered else {}
+    return MessageSummary(
+        unread=sum(1 for item in items if item.get("newMessage") is True),
+        total=len(items),
+        action_required=sum(1 for item in items if item.get("actionRequired") is True),
+        latest_subject=_short_text(latest.get("name")),
+        latest_posted=_short_text(latest.get("postedTimestamp") or latest.get("date")),
+        latest_type=_short_text(latest.get("messageType")),
+        latest_student=_short_text(latest.get("studentName")),
+    )
+
+
+# Field names to try, in order. The portal's notice shape was only seen empty.
+_NOTICE_TEXT_FIELDS = ("title", "name", "subject", "message", "body", "text", "description")
+_NOTICE_DATE_FIELDS = ("startDate", "date", "postedDate")
+
+
+def _summarize_announcements(items: list[dict[str, Any]]) -> AnnouncementSummary:
+    """Count of announcements and the text/date of the newest recognisable one."""
+
+    def _first(item: dict[str, Any], fields: tuple[str, ...]) -> str | None:
+        for name in fields:
+            text = _short_text(item.get(name))
+            if text:
+                return text
+        return None
+
+    ordered = sorted(
+        items, key=lambda item: _first(item, _NOTICE_DATE_FIELDS) or "", reverse=True
+    )
+    latest = ordered[0] if ordered else {}
+    return AnnouncementSummary(
+        count=len(items),
+        latest_text=_first(latest, _NOTICE_TEXT_FIELDS),
+        latest_date=_first(latest, _NOTICE_DATE_FIELDS),
+    )
 
 
 def _join_name(first: str | None, middle: str | None, last: str | None) -> str:

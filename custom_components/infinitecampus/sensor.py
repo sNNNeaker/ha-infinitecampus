@@ -12,6 +12,7 @@ from homeassistant.components.sensor import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.device_registry import DeviceEntryType
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -24,6 +25,27 @@ from .coordinator import (
     InfiniteCampusDataUpdateCoordinator,
     StudentSnapshot,
     attendance_today,
+)
+
+# A balance moves up and down, so no state_class: HA only allows `total` for a
+# monetary sensor, which would feed long-term statistics a meaningless "sum".
+LUNCH_BALANCE_DESCRIPTION = SensorEntityDescription(
+    key="lunch_balance",
+    translation_key="lunch_balance",
+    icon="mdi:food",
+    device_class=SensorDeviceClass.MONETARY,
+    native_unit_of_measurement="USD",
+    suggested_display_precision=2,
+)
+UNREAD_MESSAGES_DESCRIPTION = SensorEntityDescription(
+    key="unread_messages",
+    translation_key="unread_messages",
+    icon="mdi:email-alert",
+)
+ANNOUNCEMENTS_DESCRIPTION = SensorEntityDescription(
+    key="announcements",
+    translation_key="announcements",
+    icon="mdi:bullhorn",
 )
 
 
@@ -75,14 +97,31 @@ async def async_setup_entry(
 ) -> None:
     coordinator: InfiniteCampusDataUpdateCoordinator = hass.data[DOMAIN][entry.entry_id]
 
-    entities: list[InfiniteCampusStudentSensor] = []
+    entities: list[SensorEntity] = []
     course_entities: list[InfiniteCampusCourseSensor] = []
     seen_courses: set[tuple[int, int]] = set()
+    # Messages and announcements belong to the login, so they live once on an
+    # account device rather than on every student's device.
+    entities.append(
+        InfiniteCampusUnreadMessagesSensor(
+            coordinator, entry.entry_id, UNREAD_MESSAGES_DESCRIPTION
+        )
+    )
+    entities.append(
+        InfiniteCampusAnnouncementsSensor(
+            coordinator, entry.entry_id, ANNOUNCEMENTS_DESCRIPTION
+        )
+    )
     for student in coordinator.data.values():
         for description in SENSOR_DESCRIPTIONS:
             entities.append(
                 InfiniteCampusStudentSensor(coordinator, student, description)
             )
+        entities.append(
+            InfiniteCampusLunchBalanceSensor(
+                coordinator, student, LUNCH_BALANCE_DESCRIPTION
+            )
+        )
         for course in student.courses:
             key = (student.person_id, course.section_id)
             if key in seen_courses:
@@ -320,6 +359,139 @@ class InfiniteCampusCourseSensor(
         if not student:
             return None
         return student.course_grades.get(self._section_id)
+
+
+class InfiniteCampusLunchBalanceSensor(
+    CoordinatorEntity[InfiniteCampusDataUpdateCoordinator], SensorEntity
+):
+    """Lunch account balance of a student."""
+
+    _attr_has_entity_name = True
+
+    def __init__(
+        self,
+        coordinator: InfiniteCampusDataUpdateCoordinator,
+        student: StudentSnapshot,
+        description: SensorEntityDescription,
+    ) -> None:
+        super().__init__(coordinator)
+        self.entity_description = description
+        self._person_id = student.person_id
+        self._student_name = student.name
+        self._attr_unique_id = f"{student.person_id}_{description.key}"
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        return DeviceInfo(
+            identifiers={(DOMAIN, str(self._person_id))},
+            name=self._student_name,
+            manufacturer="Infinite Campus",
+            model="Student",
+        )
+
+    @property
+    def available(self) -> bool:
+        student = self.coordinator.data.get(self._person_id)
+        return super().available and bool(student and student.lunch_balance is not None)
+
+    @property
+    def native_value(self) -> float | None:
+        student = self.coordinator.data.get(self._person_id)
+        return student.lunch_balance if student else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        student = self.coordinator.data.get(self._person_id)
+        if not student or student.lunch_balance is None:
+            return None
+        # The account number is a point-of-sale identifier and is not exposed.
+        # Siblings can share one account; their sensors then show the same balance.
+        return {"shared_account": student.lunch_shared_account}
+
+
+class _InfiniteCampusAccountSensor(
+    CoordinatorEntity[InfiniteCampusDataUpdateCoordinator], SensorEntity
+):
+    """Base for sensors of the whole login (not of one student)."""
+
+    _attr_has_entity_name = True
+
+    def __init__(
+        self,
+        coordinator: InfiniteCampusDataUpdateCoordinator,
+        entry_id: str,
+        description: SensorEntityDescription,
+    ) -> None:
+        super().__init__(coordinator)
+        self.entity_description = description
+        self._entry_id = entry_id
+        self._attr_unique_id = f"{entry_id}_{description.key}"
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        return DeviceInfo(
+            identifiers={(DOMAIN, self._entry_id)},
+            name="Infinite Campus",
+            manufacturer="Infinite Campus",
+            model="Account",
+            entry_type=DeviceEntryType.SERVICE,
+        )
+
+
+class InfiniteCampusUnreadMessagesSensor(_InfiniteCampusAccountSensor):
+    """Unread portal messages (inbox index only; bodies are never opened)."""
+
+    # Free text and a child's name; the recorder keeps the counts only.
+    _unrecorded_attributes = frozenset({"latest_subject", "latest_student"})
+
+    @property
+    def available(self) -> bool:
+        return super().available and self.coordinator.account.messages is not None
+
+    @property
+    def native_value(self) -> int | None:
+        messages = self.coordinator.account.messages
+        return messages.unread if messages else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        messages = self.coordinator.account.messages
+        if not messages:
+            return None
+        return {
+            "total": messages.total,
+            "action_required": messages.action_required,
+            "latest_subject": messages.latest_subject,
+            "latest_posted": messages.latest_posted,
+            "latest_type": messages.latest_type,
+            "latest_student": messages.latest_student,
+        }
+
+
+class InfiniteCampusAnnouncementsSensor(_InfiniteCampusAccountSensor):
+    """Number of portal announcements, with the newest one's text."""
+
+    # Free text from the portal; the state alone is what the recorder keeps.
+    _unrecorded_attributes = frozenset({"latest_text"})
+
+    @property
+    def available(self) -> bool:
+        return super().available and self.coordinator.account.announcements is not None
+
+    @property
+    def native_value(self) -> int | None:
+        announcements = self.coordinator.account.announcements
+        return announcements.count if announcements else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        announcements = self.coordinator.account.announcements
+        if not announcements:
+            return None
+        return {
+            "latest_text": announcements.latest_text,
+            "latest_date": announcements.latest_date,
+        }
 
 
 def _count_days(days: list[dict[str, Any]], status: str) -> int:
