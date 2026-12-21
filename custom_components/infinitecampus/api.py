@@ -111,17 +111,35 @@ class InfiniteCampusClient:
         return await self._request_json("GET", "/campus/api/portal/students")
 
     async def async_get_roster(self, person_id: int, date_str: str) -> list[dict[str, Any]]:
-        """Fetch roster for a student."""
-        params = {
-            "_expand": "{sectionPlacements-{term}}",
-            "_crossSite": "true",
-            "_date": date_str,
-            "personID": str(person_id),
-        }
+        """Fetch roster for a student.
+
+        Campus 2651 removed /campus/resources/portal/roster (it answers 404) and the
+        parent portal now loads the schedule from /campus/api/campus/portal/studentRoster.
+        It returns the same course records, with sectionPlacements and their term
+        already expanded. Districts that have not upgraded yet still get the old path.
+        """
+        try:
+            return await self._request_json(
+                "GET",
+                f"/campus/api/campus/portal/studentRoster/{person_id}",
+                params={
+                    "date": date_str,
+                    "crossSite": "true",
+                    "personID": str(person_id),
+                },
+            )
+        except InfiniteCampusConnectionError as err:
+            if "404" not in str(err):
+                raise
         return await self._request_json(
             "GET",
             "/campus/resources/portal/roster",
-            params=params,
+            params={
+                "_expand": "{sectionPlacements-{term}}",
+                "_crossSite": "true",
+                "_date": date_str,
+                "personID": str(person_id),
+            },
         )
 
     async def async_get_assignments_total(
